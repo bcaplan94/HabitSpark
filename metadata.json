@@ -1,0 +1,9 @@
+{
+  "name": "HabitSpark: Social Hierarchy Habits",
+  "description": "A sophisticated habit tracker featuring hierarchical task roll-ups, shared social progress, and AI-driven coaching insights.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone",
+    "geolocation"
+  ]
+}
