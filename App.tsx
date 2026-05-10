@@ -1,5 +1,7 @@
 
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { Capacitor } from '@capacitor/core';
+import { PushNotifications } from '@capacitor/push-notifications';
 import { 
   Plus, 
   LayoutGrid, 
@@ -137,14 +139,58 @@ const App: React.FC = () => {
   }, [isLoading, user, habits.length]);
 
   useEffect(() => {
-    if ('Notification' in window) {
-      setPushStatus(Notification.permission as any);
+    if (Capacitor.isNativePlatform()) {
+      PushNotifications.checkPermissions().then(res => {
+        setPushStatus(res.receive === 'granted' ? 'granted' : res.receive === 'denied' ? 'denied' : 'default');
+      });
     } else {
-      setPushStatus('unsupported');
+      if ('Notification' in window) {
+        setPushStatus(Notification.permission as any);
+      } else {
+        setPushStatus('unsupported');
+      }
     }
   }, []);
 
   const subscribeUser = useCallback(async (userId: string) => {
+    if (Capacitor.isNativePlatform()) {
+      return new Promise<boolean>((resolve) => {
+        PushNotifications.removeAllListeners().then(() => {
+          PushNotifications.addListener('registration', async (token) => {
+            console.log('[Push] Native token received:', token.value);
+            try {
+              const res = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/subscribe`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ 
+                  platform: 'native',
+                  subscription: token.value, 
+                  userId,
+                  timezone: Intl.DateTimeFormat().resolvedOptions().timeZone
+                })
+              });
+              if (res.ok) {
+                console.log('[Push] Native registered with server');
+                setPushStatus('granted');
+                resolve(true);
+              } else {
+                console.error('[Push] Native server registration failed');
+                resolve(false);
+              }
+            } catch (err) {
+              resolve(false);
+            }
+          });
+          PushNotifications.addListener('registrationError', (error) => {
+            console.error('[Push] Native registration error:', error);
+            alert('Error registering for push notifications.');
+            resolve(false);
+          });
+          PushNotifications.register();
+        });
+      });
+    }
+
     if (!('serviceWorker' in navigator)) {
       alert("Browser Error: Service Workers are not supported in this browser. Notifications require a modern browser.");
       return false;
@@ -173,10 +219,11 @@ const App: React.FC = () => {
 
       console.log('[Push] Subscription generated:', subscription.endpoint);
 
-      const res = await fetch('/api/subscribe', {
+      const res = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/subscribe`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ 
+          platform: 'web',
           subscription: subscription.toJSON(), 
           userId,
           timezone: Intl.DateTimeFormat().resolvedOptions().timeZone
@@ -229,7 +276,7 @@ const App: React.FC = () => {
     const reflection = habit.notes?.[dateStr];
 
     try {
-      await fetch('/api/notify-partners', {
+      await fetch(`${import.meta.env.VITE_API_URL || ''}/api/notify-partners`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -285,14 +332,14 @@ const App: React.FC = () => {
     if (!user) return;
     try {
       // Diagnostic: Check if server even has VAPID keys set
-      const configRes = await fetch('/api/debug/push-config');
+      const configRes = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/debug/push-config`);
       const config = await configRes.json();
       if (!config.hasPublicKey || !config.hasPrivateKey) {
         alert("CRITICAL: The server is missing VAPID keys. Notifications will not work until these are set in the environment variables.");
         return;
       }
 
-      const res = await fetch('/api/test-push', {
+      const res = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/test-push`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId: user.id })
@@ -319,6 +366,25 @@ const App: React.FC = () => {
   };
 
   const requestNotificationPermission = async () => {
+    if (Capacitor.isNativePlatform()) {
+      let permStatus = await PushNotifications.checkPermissions();
+      if (permStatus.receive === 'prompt') {
+        permStatus = await PushNotifications.requestPermissions();
+      }
+      if (permStatus.receive !== 'granted') {
+        alert("Permission denied. Please enable notifications in your phone settings.");
+        return;
+      }
+      setPushStatus('granted');
+      if (user) {
+        const success = await subscribeUser(user.id);
+        if (success) {
+          alert("Native Notifications enabled and registered! You should now receive updates.");
+        }
+      }
+      return;
+    }
+
     if (!('Notification' in window)) {
       alert("This browser doesn't support notifications.");
       return;
@@ -1807,7 +1873,7 @@ const App: React.FC = () => {
                           <div className="mt-4 flex gap-2">
                             <button 
                               onClick={async () => {
-                                const res = await fetch('/api/debug/reminders');
+                                const res = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/debug/reminders`);
                                 const data = await res.json();
                                 console.log('[Debug] Scheduler State:', data);
                                 

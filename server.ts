@@ -7,6 +7,7 @@ import { createServer as createViteServer } from "vite";
 import path from "path";
 import { fileURLToPath } from "url";
 import webpush from "web-push";
+import * as firebaseAdmin from "firebase-admin";
 import fs from "fs";
 
 import { createClient } from "@supabase/supabase-js";
@@ -36,6 +37,35 @@ async function startServer() {
       publicVapidKey,
       privateVapidKey
     );
+  }
+
+  // Configure Firebase Native Push
+  if (process.env.FIREBASE_SERVICE_ACCOUNT_KEY && !firebaseAdmin.apps.length) {
+    try {
+      const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_KEY);
+      firebaseAdmin.initializeApp({
+        credential: firebaseAdmin.credential.cert(serviceAccount)
+      });
+      console.log('[Firebase] Admin SDK initialized for Native Push.');
+    } catch (err) {
+      console.error('[Firebase] Failed to parse FIREBASE_SERVICE_ACCOUNT_KEY:', err);
+    }
+  }
+
+  // Unified Notification Dispatcher
+  async function dispatchNotification(subData: any, payloadObj: any) {
+    if (subData.type === 'native' && subData.token) {
+      if (!firebaseAdmin.apps.length) throw new Error('Firebase Admin not initialized');
+      return firebaseAdmin.messaging().send({
+        token: subData.token,
+        notification: {
+          title: payloadObj.title,
+          body: payloadObj.body
+        }
+      });
+    } else {
+      return webpush.sendNotification(subData, JSON.stringify(payloadObj));
+    }
   }
 
   // API Routes
@@ -89,10 +119,14 @@ async function startServer() {
   });
 
   app.post("/api/subscribe", async (req, res) => {
-    const { subscription, userId, timezone } = req.body;
+    const { subscription, userId, timezone, platform } = req.body;
     if (!subscription || !userId) {
       return res.status(400).json({ error: "Missing subscription or userId" });
     }
+
+    const isNative = platform === 'native';
+    const subToSave = isNative ? { type: 'native', token: subscription } : subscription;
+    const endpointKey = isNative ? subscription : subscription.endpoint;
 
     try {
       // Storage: Use Supabase to persist subscriptions
@@ -100,8 +134,8 @@ async function startServer() {
         .from('push_subscriptions')
         .upsert({
           user_id: userId,
-          endpoint: subscription.endpoint,
-          subscription: subscription,
+          endpoint: endpointKey,
+          subscription: subToSave,
           timezone: timezone || 'UTC',
           updated_at: new Date().toISOString()
         }, {
@@ -204,13 +238,13 @@ async function startServer() {
               const habitName = collab.habits?.name || 'Habit';
               const taskName = r.taskName || 'Your task';
 
-              const payload = JSON.stringify({
+              const payloadObj = {
                 title: `${habitName} Reminder 🔔`,
                 body: `Time to complete: ${taskName}`,
                 icon: "/icon.png"
-              });
+              };
 
-              webpush.sendNotification(sub.subscription as any, payload).catch(err => {
+              dispatchNotification(sub.subscription, payloadObj).catch(err => {
                 addSchedulerLog(`Push error for ${collab.user_id}: ${err.message}`);
               });
 
@@ -278,26 +312,27 @@ async function startServer() {
         ? `${userName} finished ${habitName} - ${reflection}`
         : `${userName} finished ${habitName}`;
 
-      const payload = JSON.stringify({
+      const payloadObj = {
         title: "Habit Completed! 🚀",
         body: bodyText,
         icon: "/icon.png"
-      });
+      };
 
       const notifications = targetSubs.map(sub =>
-        webpush.sendNotification(sub.subscription as any, payload).then(() => {
+        dispatchNotification(sub.subscription, payloadObj).then(() => {
           console.log(`[API] Successfully sent notification to user ${sub.user_id}`);
         }).catch(async err => {
           console.error(`[API] Error sending notification to ${sub.user_id}:`, err.message);
-          // If 410 Gone or 404, remove stale subscription
-          if (err.statusCode === 410 || err.statusCode === 404) {
+          // If 410 Gone or 404 (WebPush) or messaging/registration-token-not-registered (Firebase)
+          if (err.statusCode === 410 || err.statusCode === 404 || err.code === 'messaging/registration-token-not-registered') {
             console.log(`[API] Removing stale subscription for user ${sub.user_id}`);
             const subData = sub.subscription as any;
+            const endpointKey = subData.type === 'native' ? subData.token : subData.endpoint;
             await supabase
               .from('push_subscriptions')
               .delete()
               .eq('user_id', sub.user_id)
-              .eq('endpoint', subData.endpoint);
+              .eq('endpoint', endpointKey);
           }
         })
       );
@@ -325,14 +360,14 @@ async function startServer() {
         return res.status(404).json({ error: "No subscription found for this user. Please enable notifications in the app first." });
       }
 
-      const payload = JSON.stringify({
+      const payloadObj = {
         title: "Test Notification ✅",
         body: "Your push notifications are working perfectly!",
         icon: "/icon.png"
-      });
+      };
 
       const notifications = targetSubs.map(sub =>
-        webpush.sendNotification(sub.subscription as any, payload)
+        dispatchNotification(sub.subscription, payloadObj)
       );
 
       await Promise.all(notifications);
